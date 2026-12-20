@@ -1569,6 +1569,8 @@ return Parry
                             debounce = false,
                             until_at = 0,
                             accuracy = 1.5,
+                            ballDebounce = setmetatable({}, { __mode = "k" }),
+                            ballUntil = setmetatable({}, { __mode = "k" }),
                         }
                         abilityEspState = {
                             labels = {
@@ -1583,33 +1585,51 @@ return Parry
 
                         do
                             local AP = {
-                                coreLead = 0.17,
+                                coreLead = 0.165,
                                 looseLead = 0.11,
-                                pingScale = 0.65,
-                                fastSpeed = 240,
-                                fastTrim = 0.055,
-                                curveTrim = 0.04,
-                                minFire = 9,
-                                panicSeconds = 0.055,
-                                contact = 2.25,
-                                horizon = 1.6,
-                                step = 0.006,
-                                window = 0.12,
-                                minWindow = 0.032,
-                                resetAngle = 0.85,
-                                maxPlayerSpeed = 85,
-                                rearmFloor = 0.16,
+                                pingScale = 0.68,
+                                jitterAlpha = 0.25,
+                                jitterCap = 0.045,
+                                fastSpeed = 235,
+                                fastTrim = 0.06,
+                                curveTrim = 0.045,
+                                minFire = 9.5,
+                                panicSeconds = 0.06,
+                                contact = 2.1,
+                                contactSpeedScale = 0.004,
+                                horizon = 1.75,
+                                step = 0.005,
+                                window = 0.14,
+                                minWindow = 0.028,
+                                resetAngle = 0.9,
+                                maxPlayerSpeed = 90,
+                                rearmFloor = 0.13,
                             }
                             ballState.ap = AP
                             ballState.positionTimes = ballState.positionTimes or {}
                             local tracks = setmetatable({}, { __mode = "k" })
-                            local RING = 32
+                            local RING = 40
                             local clamp = math.clamp
-                            local acos, sin, cos = math.acos, math.sin, math.cos
+                            local acos, sin, cos, abs = math.acos, math.sin, math.cos, math.abs
+                            local pingJitter = 0
+                            local lastPingSample = nil
+
+                            local function samplePing(rawPing)
+                                local p = math.max(tonumber(rawPing) or 0, 0)
+                                if lastPingSample then
+                                    local dev = abs(p - lastPingSample) / 1000
+                                    pingJitter = pingJitter + (dev - pingJitter) * AP.jitterAlpha
+                                    pingJitter = clamp(pingJitter, 0, AP.jitterCap)
+                                end
+                                lastPingSample = p
+                                return p / 1000, pingJitter
+                            end
 
                             ballState.apReset = function(ball)
                                 if ball then
                                     tracks[ball] = nil
+                                    parryState.ballDebounce[ball] = nil
+                                    parryState.ballUntil[ball] = nil
                                 end
                             end
 
@@ -1619,9 +1639,9 @@ return Parry
                                 local bp = ball.Position
                                 if p and t then
                                     local age = now - t
-                                    if age >= 0 and age <= 0.18 then
+                                    if age >= 0 and age <= 0.16 then
                                         local pred = p + vel * age
-                                        if (pred - bp).Magnitude <= 35 then
+                                        if (pred - bp).Magnitude <= 30 then
                                             return pred
                                         end
                                     end
@@ -1629,22 +1649,39 @@ return Parry
                                 return bp
                             end
 
-                            local function track(ball, dir, speed, now)
+                            local function signedAngle2D(a, b, axis)
+                                local dot = clamp(a:Dot(b), -1, 1)
+                                local ang = acos(dot)
+                                if ang < 1e-5 then
+                                    return 0
+                                end
+                                local cross = a:Cross(b)
+                                local sign = cross:Dot(axis) >= 0 and 1 or -1
+                                return ang * sign
+                            end
+
+                            local function track(ball, dir, speed, now, toPlayer)
                                 local tr = tracks[ball]
                                 if not tr then
-                                    tr = { n = 0, head = 0, t = {}, d = {}, s = {}, omega = 0, accel = 0, ready = false }
+                                    tr = {
+                                        n = 0, head = 0,
+                                        t = {}, d = {}, s = {},
+                                        omega = 0, omegaSigned = 0, accel = 0,
+                                        ready = false,
+                                    }
                                     tracks[ball] = tr
                                 end
                                 if tr.n > 0 then
                                     local last = tr.head
                                     local gap = now - tr.t[last]
-                                    if gap < 0.002 then
+                                    if gap < 0.0015 then
                                         return tr
                                     end
                                     local ang = acos(clamp(tr.d[last]:Dot(dir), -1, 1))
                                     local ratio = speed / math.max(tr.s[last], 1e-3)
-                                    if gap > 0.25 or ang > AP.resetAngle or ratio > 1.85 or ratio < 0.52 then
-                                        tr.n, tr.head, tr.ready, tr.omega, tr.accel = 0, 0, false, 0, 0
+                                    if gap > 0.25 or ang > AP.resetAngle or ratio > 1.9 or ratio < 0.5 then
+                                        tr.n, tr.head, tr.ready = 0, 0, false
+                                        tr.omega, tr.omegaSigned, tr.accel = 0, 0, 0
                                     end
                                 end
                                 local h = tr.head % RING + 1
@@ -1653,41 +1690,85 @@ return Parry
                                 if tr.n < RING then
                                     tr.n = tr.n + 1
                                 end
-                                local oldest
+
+                                -- Linear regression over recent samples inside window for cleaner omega & accel
+                                local sumT, sumW, sumS = 0, 0, 0
+                                local count = 0
                                 local idx = h
-                                for _ = 1, tr.n - 1 do
-                                    idx = idx - 1
-                                    if idx < 1 then
-                                        idx = RING
-                                    end
-                                    if now - tr.t[idx] > AP.window then
+                                local baseT = now
+                                local axis = toPlayer and toPlayer:Cross(dir)
+                                if axis and axis.Magnitude > 1e-4 then
+                                    axis = axis.Unit
+                                else
+                                    axis = Vector3.yAxis
+                                end
+                                local prevD, prevT = dir, now
+                                local samples = {}
+                                for k = 1, tr.n do
+                                    local tk = tr.t[idx]
+                                    if now - tk > AP.window and k > 1 then
                                         break
                                     end
-                                    oldest = idx
+                                    samples[#samples + 1] = { t = tk - baseT, d = tr.d[idx], s = tr.s[idx] }
+                                    idx = idx - 1
+                                    if idx < 1 then idx = RING end
                                 end
-                                if oldest then
-                                    local age = now - tr.t[oldest]
-                                    if age >= AP.minWindow then
-                                        local ang = acos(clamp(tr.d[oldest]:Dot(dir), -1, 1))
-                                        local w = ang / age
-                                        local a = (speed - tr.s[oldest]) / age
+                                if #samples >= 2 then
+                                    local newest = samples[1]
+                                    local oldest = samples[#samples]
+                                    local span = newest.t - oldest.t
+                                    if span >= AP.minWindow then
+                                        local sSumT, sSumS, sSumTS, sSumT2 = 0, 0, 0, 0
+                                        local wSumT, wSumW, wSumTW, wSumT2 = 0, 0, 0, 0
+                                        local cumAngle = 0
+                                        for i = #samples, 2, -1 do
+                                            local cur = samples[i]
+                                            local nxt = samples[i - 1]
+                                            local dt = nxt.t - cur.t
+                                            if dt > 1e-5 then
+                                                local dAng = signedAngle2D(cur.d, nxt.d, axis)
+                                                cumAngle = cumAngle + dAng
+                                                local midT = (cur.t + nxt.t) * 0.5
+                                                local instW = dAng / dt
+                                                wSumT += midT; wSumW += instW; wSumTW += midT * instW; wSumT2 += midT * midT
+                                                count += 1
+                                            end
+                                        end
+                                        for i = 1, #samples do
+                                            local sp = samples[i]
+                                            sSumT += sp.t; sSumS += sp.s; sSumTS += sp.t * sp.s; sSumT2 += sp.t * sp.t
+                                        end
+                                        local nSp = #samples
+                                        local denomS = nSp * sSumT2 - sSumT * sSumT
+                                        local accelSlope = abs(denomS) > 1e-6 and ((nSp * sSumTS - sSumT * sSumS) / denomS) or ((newest.s - oldest.s) / span)
+
+                                        local wSigned = cumAngle / span
+                                        if count >= 2 then
+                                            local denomW = count * wSumT2 - wSumT * wSumT
+                                            if abs(denomW) > 1e-6 then
+                                                local regW = (count * wSumTW - wSumT * wSumW) / denomW
+                                                wSigned = wSigned * 0.6 + regW * 0.4
+                                            end
+                                        end
+                                        local wAbs = abs(wSigned)
                                         if tr.ready then
-                                            tr.omega = tr.omega + (w - tr.omega) * 0.68
-                                            tr.accel = tr.accel + (a - tr.accel) * 0.48
+                                            tr.omegaSigned = tr.omegaSigned + (wSigned - tr.omegaSigned) * 0.65
+                                            tr.omega = tr.omega + (wAbs - tr.omega) * 0.72
+                                            tr.accel = tr.accel + (accelSlope - tr.accel) * 0.52
                                         else
-                                            tr.omega, tr.accel, tr.ready = w, a, true
+                                            tr.omegaSigned, tr.omega, tr.accel, tr.ready = wSigned, wAbs, accelSlope, true
                                         end
                                     end
                                 end
                                 return tr
                             end
 
-                            local function rollout(pos, vel, pPos, pVel, omega, accel)
+                            local function rollout(pos, vel, pPos, pVel, omegaSigned, accel, speedRef)
                                 local speed = vel.Magnitude
                                 if speed < 1e-3 then
                                     return nil
                                 end
-                                local contact = AP.contact
+                                local contact = AP.contact + (speedRef or speed) * AP.contactSpeedScale
                                 local h = AP.step
                                 local dir = vel / speed
                                 local p, s, t = pos, speed, 0
@@ -1698,24 +1779,26 @@ return Parry
                                 end
                                 local steps = math.floor(AP.horizon / h)
                                 for _ = 1, steps do
-                                    local to = pPos + pVel * t - p
+                                    local targetP = pPos + pVel * t
+                                    local to = targetP - p
                                     local d = to.Magnitude
                                     if d < 1e-4 then
                                         return t, 0
                                     end
                                     local toU = to / d
-                                    local cosA = clamp(dir:Dot(toU), -1, 1)
-                                    local ang = acos(cosA)
-                                    local turn = omega * h
-                                    if turn > 0 and ang > 1e-5 then
-                                        if ang <= turn then
-                                            dir = toU
-                                        else
-                                            local perp = toU - dir * cosA
-                                            local pm = perp.Magnitude
-                                            if pm > 1e-6 then
-                                                dir = (dir * cos(turn) + (perp / pm) * sin(turn)).Unit
-                                            end
+                                    local axis = dir:Cross(toU)
+                                    local axisLen = axis.Magnitude
+                                    local turn = omegaSigned * h
+                                    if abs(turn) > 1e-5 then
+                                        if axisLen > 1e-5 then
+                                            axis = axis / axisLen
+                                            local cosT, sinT = cos(turn), sin(turn)
+                                            dir = (dir * cosT + axis:Cross(dir) * sinT + axis * (axis:Dot(dir) * (1 - cosT))).Unit
+                                        end
+                                        -- blend slightly toward intercept when curve is snapping inward
+                                        local angToTarget = acos(clamp(dir:Dot(toU), -1, 1))
+                                        if angToTarget < abs(turn) * 1.25 then
+                                            dir = dir:Lerp(toU, 0.35).Unit
                                         end
                                     end
                                     s = math.max(s + accel * h, 1)
@@ -1729,7 +1812,7 @@ return Parry
                                     end
                                     if nd < bestD then
                                         bestD, bestT = nd, t
-                                    elseif nd > bestD + 4 + s * h * 2 then
+                                    elseif nd > bestD + 3.5 + s * h * 2 then
                                         break
                                     end
                                 end
@@ -1743,7 +1826,9 @@ return Parry
                                 local vel = zoomies and zoomies.VectorVelocity or ball.AssemblyLinearVelocity
                                 local speed = vel.Magnitude
                                 if speed >= 1 then
-                                    track(ball, vel / speed, speed, now)
+                                    local root = localPlayer.Character and localPlayer.Character.PrimaryPart
+                                    local toPlayer = root and (root.Position - livePosition(ball, vel, now)) or nil
+                                    track(ball, vel / speed, speed, now, toPlayer)
                                 end
                             end
 
@@ -1758,26 +1843,29 @@ return Parry
                                         return nil
                                     end
                                 end
-                                local tr = track(ball, vel / speed, speed, now)
                                 local pos = livePosition(ball, vel, now)
                                 local rootPos = root.Position
+                                local toPlayer = rootPos - pos
+                                local dist = toPlayer.Magnitude
+                                local tr = track(ball, vel / speed, speed, now, toPlayer)
                                 local pVel = root.AssemblyLinearVelocity
                                 local pSpeed = pVel.Magnitude
                                 if pSpeed > AP.maxPlayerSpeed then
                                     pVel = pVel * (AP.maxPlayerSpeed / pSpeed)
                                     pSpeed = AP.maxPlayerSpeed
                                 end
-                                local dist = (rootPos - pos).Magnitude
-                                local toPlayer = rootPos - pos
                                 local closing = dist > 1e-3 and (vel:Dot(toPlayer / dist) > 0) or true
-                                local omega = tr.ready and clamp(tr.omega, 0, 32) or 0
-                                local accel = tr.ready and clamp(tr.accel, -speed * 0.5, speed * 1.75) or 0
+                                local omegaSigned = tr.ready and clamp(tr.omegaSigned, -34, 34) or 0
+                                local omega = tr.ready and clamp(tr.omega, 0, 34) or 0
+                                local accel = tr.ready and clamp(tr.accel, -speed * 0.5, speed * 1.9) or 0
                                 local chord = math.max(dist - AP.contact, 0) / speed
                                 local info = {
                                     speed = speed,
                                     dist = dist,
                                     chord = chord,
                                     omega = omega,
+                                    omegaSigned = omegaSigned,
+                                    accel = accel,
                                     ready = tr.ready,
                                     curving = false,
                                     closing = closing,
@@ -1791,14 +1879,120 @@ return Parry
                                 end
                                 local tPred = chord
                                 if tr.ready then
-                                    local ok, t = pcall(rollout, pos, vel, rootPos, pVel, omega, accel)
+                                    local ok, t = pcall(rollout, pos, vel, rootPos, pVel, omegaSigned, accel, speed)
                                     if ok and t and t == t then
                                         tPred = math.max(t, 0)
                                     end
                                 end
                                 info.tPred = tPred
-                                info.curving = (tr.ready and (tPred > chord * 1.10 + 0.010 or omega > 1.0)) or (tick() - (ballState.state.Curving or 0) < 0.25)
+                                info.curving = (tr.ready and (tPred > chord * 1.09 + 0.008 or omega > 0.95)) or (tick() - (ballState.state.Curving or 0) < 0.25)
                                 return info
+                            end
+
+                            parryState.check = function(dt)
+                                if not config.auto_parry then
+                                    return
+                                end
+                                local character = localPlayer.Character
+                                local rootPart = character and character.PrimaryPart
+                                if not rootPart then
+                                    return
+                                end
+                                local clock = os.clock()
+                                local allBalls = ballState.get_all()
+                                for i = 1, #allBalls do
+                                    ballState.apTouch(allBalls[i], clock)
+                                end
+                                if detectBlocks and detectBlocks() then return end
+                                if cooldownCheck and cooldownCheck() then return end
+                                if triggerbotState.busy then
+                                    return
+                                end
+                                local now = tick()
+                                if parryState.debounce or now < parryState.until_at then
+                                    return
+                                end
+                                local position = rootPart.Position
+                                local ping = dataPing:GetValue()
+                                local pingSec, jitterSec = samplePing(ping)
+                                local pingStuds = clampValue(ping / 100, 5, 18)
+                                local tornado = runtime:FindFirstChild("Tornado")
+                                local tornadoTime = tornado and (tornado:GetAttribute("TornadoTime") or 1)
+                                local slider = clampValue(config.accuracy or 100, 1, 100)
+                                local loose = 1 - (slider / 100)
+                                local frame = clampValue(dt or (1 / 60), 1 / 240, 1 / 20)
+
+                                local lead = AP.coreLead + loose * AP.looseLead + pingSec * AP.pingScale + jitterSec * 0.5
+                                local fireWindow = lead + frame * 0.5
+                                local bestBall, bestScore, bestInfo, bestLead, bestWhy
+
+                                for i = 1, #allBalls do
+                                    local ball = allBalls[i]
+                                    local zoomies = ball and ball:FindFirstChild("zoomies")
+                                    if zoomies then
+                                        local targetAttr = ball:GetAttribute("target")
+                                        if detectDribble and (config.parry_on_dribble or config.dribble_detection) then
+                                            local dSpeed = zoomies.VectorVelocity.Magnitude
+                                            local dDist = (position - ballState.position(ball)).Magnitude
+                                            local dReach = pingStuds + maxValue(dSpeed / 2.4, 9.5)
+                                            if detectDribble(ball, dDist, dReach) and not parryState.ballDebounce[ball] then
+                                                parryController.fire()
+                                                parryState.debounce = true
+                                                parryState.ballDebounce[ball] = true
+                                                parryState.ballUntil[ball] = now + math.max(AP.rearmFloor, 0.22)
+                                                parryState.until_at = now + math.max(AP.rearmFloor, 0.22)
+                                                return
+                                            end
+                                        end
+                                        if targetAttr == name then
+                                            local ballLock = parryState.ballDebounce[ball] and now < (parryState.ballUntil[ball] or 0)
+                                            if not ballLock then
+                                                if ball:FindFirstChild("AeroDynamicSlashVFX") then
+                                                    Debris:AddItem(ball.AeroDynamicSlashVFX, 0)
+                                                    ballState.state.AerodynamicTime = now
+                                                end
+                                                if not (tornado and now - ballState.state.AerodynamicTime < (tornadoTime or 1) + 0.314159) then
+                                                    local info = ballState.apAssess(ball, rootPart, clock, fireWindow + 0.09)
+                                                    if info and (info.closing or info.dist <= AP.minFire * 1.4) then
+                                                        local accelBoost = info.accel > 0 and clamp(info.accel / 600, 0, 0.04) or 0
+                                                        local leadBall = lead
+                                                            - clampValue((info.speed - AP.fastSpeed) / 360, 0, 1) * AP.fastTrim
+                                                            - (info.curving and AP.curveTrim or 0)
+                                                            + accelBoost
+                                                        local ballWindow = leadBall + frame * 0.5
+                                                        local why
+                                                        if info.dist <= AP.minFire then
+                                                            why = "near"
+                                                        elseif info.dist <= info.speed * AP.panicSeconds then
+                                                            why = "panic"
+                                                        elseif info.tPred <= ballWindow then
+                                                            why = "time"
+                                                        end
+                                                        if why then
+                                                            local score = info.tPred + info.dist / math.max(info.speed, 1) * 0.2
+                                                            if not bestScore or score < bestScore then
+                                                                bestScore, bestBall, bestInfo, bestLead, bestWhy = score, ball, info, leadBall, why
+                                                            end
+                                                        end
+                                                    end
+                                                end
+                                            end
+                                        end
+                                    end
+                                end
+
+                                if bestBall then
+                                    parryController.fire()
+                                    parryState.debounce = true
+                                    parryState.ballDebounce[bestBall] = true
+                                    local adaptiveHold = clampValue(0.18 + pingSec * 0.55, AP.rearmFloor, 0.42)
+                                    parryState.ballUntil[bestBall] = now + adaptiveHold
+                                    parryState.until_at = now + adaptiveHold
+                                    parryState.lastFire = { t = clock, tPred = bestInfo.tPred, lead = bestLead, ball = bestBall }
+                                    if _G.oxy_ap_debug then
+                                        print(string.format("[oxy ap] fire(%s) tPred=%.3f lead=%.3f ping=%.0f j=%.3f speed=%.0f dist=%.1f w=%.2f a=%.0f curving=%s", bestWhy, bestInfo.tPred, bestLead, ping, jitterSec, bestInfo.speed, bestInfo.dist, bestInfo.omegaSigned, bestInfo.accel, tostring(bestInfo.curving)))
+                                    end
+                                end
                             end
                         end
                         ballState.curved = function(inputValue)
@@ -1954,103 +2148,6 @@ return Parry
                             end)
                         end
                         abilityEspState.init()
-                        parryState.check = function(dt)
-                            if not config.auto_parry then
-                                return
-                            end
-                            local character = localPlayer.Character
-                            local rootPart = character and character.PrimaryPart
-                            if not rootPart then
-                                return
-                            end
-                            local clock = os.clock()
-                            local allBalls = ballState.get_all()
-                            for i = 1, #allBalls do
-                                ballState.apTouch(allBalls[i], clock)
-                            end
-                            if detectBlocks and detectBlocks() then return end
-                            if cooldownCheck and cooldownCheck() then return end
-                            if triggerbotState.busy then
-                                return
-                            end
-                            local now = tick()
-                            if parryState.debounce or now < parryState.until_at then
-                                return
-                            end
-                            local position = rootPart.Position
-                            local ping = dataPing:GetValue()
-                            local pingSec = ping / 1000
-                            local pingStuds = clampValue(ping / 100, 5, 18)
-                            local tornado = runtime:FindFirstChild("Tornado")
-                            local tornadoTime = tornado and (tornado:GetAttribute("TornadoTime") or 1)
-                            local slider = clampValue(config.accuracy or 100, 1, 100)
-                            local loose = 1 - (slider / 100)
-                            local AP = ballState.ap
-                            local frame = clampValue(dt or (1 / 60), 1 / 240, 1 / 20)
-
-                            local lead = AP.coreLead + loose * AP.looseLead + pingSec * AP.pingScale
-                            local fireWindow = lead + frame * 0.5
-                            local bestBall, bestScore, bestInfo, bestLead, bestWhy
-
-                            for i = 1, #allBalls do
-                                local ball = allBalls[i]
-                                local zoomies = ball and ball:FindFirstChild("zoomies")
-                                if zoomies then
-                                    local targetAttr = ball:GetAttribute("target")
-                                    if detectDribble and (config.parry_on_dribble or config.dribble_detection) then
-                                        local dSpeed = zoomies.VectorVelocity.Magnitude
-                                        local dDist = (position - ballState.position(ball)).Magnitude
-                                        local dReach = pingStuds + maxValue(dSpeed / 2.4, 9.5)
-                                        if detectDribble(ball, dDist, dReach) then
-                                            parryController.fire()
-                                            parryState.debounce = true
-                                            parryState.until_at = now + math.max(AP.rearmFloor, 0.25)
-                                            return
-                                        end
-                                    end
-                                    if targetAttr == name then
-                                        if ball:FindFirstChild("AeroDynamicSlashVFX") then
-                                            Debris:AddItem(ball.AeroDynamicSlashVFX, 0)
-                                            ballState.state.AerodynamicTime = now
-                                        end
-                                        if not (tornado and now - ballState.state.AerodynamicTime < (tornadoTime or 1) + 0.314159) then
-                                            local info = ballState.apAssess(ball, rootPart, clock, fireWindow + 0.08)
-                                            if info and (info.closing or info.dist <= AP.minFire * 1.35) then
-                                                local leadBall = lead
-                                                    - clampValue((info.speed - AP.fastSpeed) / 380, 0, 1) * AP.fastTrim
-                                                    - (info.curving and AP.curveTrim or 0)
-                                                local ballWindow = leadBall + frame * 0.5
-                                                local why
-                                                if info.dist <= AP.minFire then
-                                                    why = "near"
-                                                elseif info.dist <= info.speed * AP.panicSeconds then
-                                                    why = "panic"
-                                                elseif info.tPred <= ballWindow then
-                                                    why = "time"
-                                                end
-                                                if why then
-                                                    local score = info.tPred + info.dist / math.max(info.speed, 1) * 0.25
-                                                    if not bestScore or score < bestScore then
-                                                        bestScore, bestBall, bestInfo, bestLead, bestWhy = score, ball, info, leadBall, why
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
-                            end
-
-                            if bestBall then
-                                parryController.fire()
-                                parryState.debounce = true
-                                local adaptiveHold = clampValue(0.22 + pingSec * 0.6, AP.rearmFloor, 0.45)
-                                parryState.until_at = now + adaptiveHold
-                                parryState.lastFire = { t = clock, tPred = bestInfo.tPred, lead = bestLead }
-                                if _G.oxy_ap_debug then
-                                    print(string.format("[oxy ap] fire(%s) tPred=%.3f lead=%.3f ping=%.0f speed=%.0f dist=%.1f omega=%.2f curving=%s", bestWhy, bestInfo.tPred, bestLead, ping, bestInfo.speed, bestInfo.dist, bestInfo.omega, tostring(bestInfo.curving)))
-                                end
-                            end
-                        end
                         parryState.set = function(autoParry)
                             config.auto_parry = autoParry
                             if autoParry then
@@ -2092,6 +2189,8 @@ return Parry
                                 parryState.lastFire = nil
                                 print(string.format("[oxy ap] success %.3fs after fire (tPred at fire %.3f, lead %.3f, ping %.0f)", os.clock() - lf.t, lf.tPred, lf.lead, dataPing:GetValue()))
                             end
+                            parryState.debounce = false
+                            parryState.until_at = 0
                             if spamController and spamController.note_success then
                                 pcall(spamController.note_success)
                             end
